@@ -1,0 +1,25 @@
+model:
+  path: yolov8m.pt
+  confidence_threshold: 0.1
+  imgsz: 1280
+density:
+  thresholds:
+    LOW: 5
+    MEDIUM: 15
+    HIGH: 30
+congestion:
+  person_count_threshold: 25
+flow_line:
+  point_a:
+  - 652
+  - 836
+  point_b:
+  - 792
+  - 660
+
+checkpoint:
+  id: "AIRPORT-GATE-01"
+
+output:
+  json_interval_seconds: 5
+  json_output_dir: "output/json_reports"

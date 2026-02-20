@@ -1,0 +1,55 @@
+# ═══════════════════════════════════════════════════════════
+#  Multi-Stream Queue Detection - Configuration
+# ═══════════════════════════════════════════════════════════
+#
+#  Hardware target: NVIDIA MX250 (2GB VRAM) / i5 8th Gen
+#
+#  GPU Memory Budget:
+#    YOLOv8m weights     ~  380 MB
+#    Batch of 8 @ 960px  ~  200 MB
+#    Overhead            ~   70 MB
+#    Total               ~  650 MB (safe within 2 GB)
+# ═══════════════════════════════════════════════════════════
+
+# -- Video Input Folder ------------------------------------
+video_folder: "input_videos"
+
+# -- Model / Inference ------------------------------------
+model_path: "yolov8m.pt"
+imgsz: 960                    # Higher res catches small/distant people
+confidence: 0.12              # Lower threshold for overhead cameras
+device: "auto"
+
+# -- Frame Processing -------------------------------------
+target_fps: 2.0
+frame_skip: 15
+
+# -- Queue Detection (DBSCAN + Graph Connectivity) --------
+min_cluster_size: 5           # min people to form a queue
+dbscan_eps: 150.0             # DBSCAN neighbourhood radius (px)
+queue_max_width: 5.0          # max perpendicular width (meters)
+queue_min_path_length: 3      # min nodes in longest connected chain
+queue_max_velocity: 15.0      # max avg velocity (px/frame)
+queue_stability_frames: 2     # consecutive frames to confirm queue
+
+# -- Output -----------------------------------------------
+output_mode: "display"
+output_dir: "output/processed"
+grid_width: 1280
+grid_height: 720
+json_interval_seconds: 5.0
+
+# ═══════════════════════════════════════════════════════════
+#  SCALING NOTES (for RTX GPU upgrade)
+# ═══════════════════════════════════════════════════════════
+#
+#  1. Use model_path: "yolov8s.pt" or "yolov8m.pt"
+#  2. Increase imgsz to 640 or 1280
+#  3. Increase target_fps to 5-10
+#  4. Increase confidence to 0.3
+#  5. Add more videos to input_videos/ (up to 30+)
+#
+#  For RTSP cameras, add video_sources list:
+#    video_sources:
+#      - "rtsp://user:pass@192.168.1.100:554/stream1"
+# ═══════════════════════════════════════════════════════════
