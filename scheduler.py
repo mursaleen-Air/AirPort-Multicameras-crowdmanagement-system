@@ -118,9 +118,6 @@ class Scheduler:
                     qd = self._queue_detectors.get(sid)
                     queues = qd.detect(dets) if qd else []
 
-                    if queues:
-                        print(f"  >>> {sid}: {len(queues)} CONFIRMED queue(s)!")
-
                     # Full analytics
                     state = self.video_manager.get_stream_state(sid)
                     if state:
@@ -239,10 +236,13 @@ class Scheduler:
             total_ppl = sum(q.person_count for q in result.queues)
             best_q = max(result.queues, key=lambda q: q.stability_frames)
             q_color = (0, 255, 255) if total_ppl <= 10 else (0, 0, 255)
+            avg_wait = max(q.est_wait_min for q in result.queues)
+            total_len = sum(q.queue_length_m for q in result.queues)
             cv2.putText(frame,
-                        f"QUEUE DETECTED: {n_q} | "
-                        f"{total_ppl} people | Path: {best_q.longest_path} | "
-                        f"~{best_q.length_estimate}m | "
+                        f"QUEUE: {n_q} | "
+                        f"{total_ppl} people | "
+                        f"~{total_len}m | "
+                        f"Wait: ~{avg_wait} min | "
                         f"Stable: {best_q.stability_frames}f",
                         (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                         q_color, 2, cv2.LINE_AA)
@@ -307,10 +307,11 @@ class Scheduler:
                     queues_data.append({
                         "queue_id": q.queue_id,
                         "person_count": q.person_count,
-                        "longest_path": q.longest_path,
-                        "cluster_width_m": q.cluster_width,
+                        "queue_length_m": q.queue_length_m,
+                        "est_wait_min": q.est_wait_min,
+                        "pca_ratio": q.pca_ratio,
+                        "aspect_ratio": q.aspect_ratio,
                         "avg_velocity": q.avg_velocity,
-                        "length_estimate_m": q.length_estimate,
                         "stability_frames": q.stability_frames,
                     })
 

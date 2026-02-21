@@ -51,11 +51,11 @@ class Config:
 
     # ── Queue detection (DBSCAN + Graph Connectivity) ────────
     min_cluster_size: int = 5           # min people to form a queue
-    dbscan_eps: float = 150.0           # DBSCAN neighbourhood radius (px)
-    queue_max_width: float = 5.0        # max perpendicular width (meters)
-    queue_min_path_length: int = 3      # min nodes in longest path
+    dbscan_eps: float = 80.0            # DBSCAN neighbourhood radius (px)
+    queue_max_width: float = 3.5        # max perpendicular width (meters)
+    queue_min_path_length: int = 4      # min nodes in longest path
     queue_max_velocity: float = 15.0    # max avg velocity (px/frame)
-    queue_stability_frames: int = 2     # consecutive frames to confirm
+    queue_stability_frames: int = 5     # consecutive frames to confirm
 
     # ── Output ───────────────────────────────────────────────
     output_mode: str = "display"        # "display" or "save"
@@ -118,11 +118,11 @@ class Config:
             target_fps=raw.get("target_fps", 2.0),
             frame_skip=raw.get("frame_skip", 15),
             min_cluster_size=raw.get("min_cluster_size", 5),
-            dbscan_eps=raw.get("dbscan_eps", 150.0),
-            queue_max_width=raw.get("queue_max_width", 5.0),
-            queue_min_path_length=raw.get("queue_min_path_length", 3),
+            dbscan_eps=raw.get("dbscan_eps", 80.0),
+            queue_max_width=raw.get("queue_max_width", 3.5),
+            queue_min_path_length=raw.get("queue_min_path_length", 4),
             queue_max_velocity=raw.get("queue_max_velocity", 15.0),
-            queue_stability_frames=raw.get("queue_stability_frames", 2),
+            queue_stability_frames=raw.get("queue_stability_frames", 5),
             output_mode=raw.get("output_mode", "display"),
             output_dir=raw.get("output_dir", "output/processed"),
             grid_width=raw.get("grid_width", 1280),

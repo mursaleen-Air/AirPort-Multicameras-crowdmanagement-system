@@ -1,26 +1,30 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║  Queue Detector v4 — Graph Connectivity + Serpentine Queues ║
+║  Queue Detector v6 — PCA Elongation + Graph Connectivity    ║
 ╚══════════════════════════════════════════════════════════════╝
 
-Pipeline per frame:
-    Step 1 — YOLO detections → person bboxes + centroids
-    Step 2 — Centroid Tracker → persistent IDs + velocity
-    Step 3 — DBSCAN → spatial clusters
-    Step 4 — Graph connectivity analysis per cluster
-    Step 5 — Width + velocity + path-length filter
-    Step 6 — Temporal stability (≥N consecutive frames)
+A QUEUE is a narrow, elongated formation of stationary people.
+A CROWD is a dense, roughly circular blob.
 
-Decision rule (soft 3-of-4 voting):
-    cluster_size ≥ 4              AND
-    longest_path_length ≥ 4       (+1)
-    cluster_width ≤ max_width     (+1)
-    avg_velocity < threshold      (+1)
-    avg_nn_distance < eps*1.2     (+1)
-    score ≥ 3                     AND
-    persisted ≥ stability_frames  →  CONFIRMED QUEUE
+Discriminators (queue vs crowd):
+  ┌────────────────────┬──────────┬──────────┐
+  │ Metric             │ Queue    │ Crowd    │
+  ├────────────────────┼──────────┼──────────┤
+  │ PCA λ1/λ2 ratio   │ 5–20+    │ 1–2      │
+  │ Bbox aspect ratio  │ 3–10+    │ 1–2      │
+  │ Graph path length  │ 4+       │ 4+ (any) │
+  │ Velocity           │ Low      │ Variable │
+  └────────────────────┴──────────┴──────────┘
 
-Handles curved, serpentine, diagonal queues — no linearity required.
+Decision rule:
+  HARD gates (must pass ALL):
+    cluster_size ≥ min_cluster   (4)
+    path_length  ≥ min_path      (4)
+    pca_ratio    ≥ 3.0           (elongated, not blob)
+  SOFT scoring (need ≥ 2 of 3):
+    bbox_aspect  ≥ 2.5
+    velocity     < max_velocity
+    nn_distance  < eps × 1.5
 """
 
 from __future__ import annotations
@@ -41,14 +45,11 @@ logger = logging.getLogger("QueueDetector")
 
 
 # ═════════════════════════════════════════════════════════════
-#  CENTROID TRACKER (lightweight, with velocity)
+#  CENTROID TRACKER
 # ═════════════════════════════════════════════════════════════
 
 class CentroidTracker:
-    """
-    Nearest-neighbour centroid tracker with velocity estimation.
-    Assigns persistent IDs. Tracks position history for velocity.
-    """
+    """Nearest-neighbour centroid tracker with velocity estimation."""
 
     def __init__(self, max_disappeared: int = 15, max_distance: float = 80.0):
         self._next_id = 0
@@ -60,8 +61,6 @@ class CentroidTracker:
         self._max_distance = max_distance
 
     def update(self, centroids: np.ndarray) -> Dict[int, np.ndarray]:
-        """Update tracker with new centroids. Returns id → position."""
-
         if len(centroids) == 0:
             for oid in list(self._disappeared.keys()):
                 self._disappeared[oid] += 1
@@ -82,13 +81,11 @@ class CentroidTracker:
         cols = D.argmin(axis=1)[rows]
 
         used_rows, used_cols = set(), set()
-
         for row, col in zip(rows, cols):
             if row in used_rows or col in used_cols:
                 continue
             if D[row, col] > self._max_distance:
                 continue
-
             oid = obj_ids[row]
             old_pos = self._objects[oid]
             new_pos = centroids[col]
@@ -117,21 +114,17 @@ class CentroidTracker:
 
     def get_avg_velocity_near(self, centroids: np.ndarray,
                                radius: float = 80.0) -> float:
-        """Average velocity of tracked persons near the given centroids."""
         if len(self._objects) == 0 or len(centroids) == 0:
             return 0.0
-
         velocities = []
         tracked_pos = np.array(list(self._objects.values()))
         tracked_ids = list(self._objects.keys())
-
         for centroid in centroids:
             dists = np.linalg.norm(tracked_pos - centroid, axis=1)
             nearest_idx = np.argmin(dists)
             if dists[nearest_idx] < radius:
                 tid = tracked_ids[nearest_idx]
                 velocities.append(self.get_velocity(tid))
-
         return float(np.mean(velocities)) if velocities else 0.0
 
     def _register(self, centroid: np.ndarray):
@@ -149,15 +142,92 @@ class CentroidTracker:
 
 
 # ═════════════════════════════════════════════════════════════
-#  GRAPH-BASED CLUSTER ANALYZER
+#  CLUSTER ANALYZER
 # ═════════════════════════════════════════════════════════════
 
 class ClusterAnalyzer:
-    """Graph connectivity and geometry analysis for queue detection."""
+    """Geometric and graph analysis for queue vs crowd discrimination."""
+
+    @staticmethod
+    def compute_pca_ratio(centroids: np.ndarray) -> float:
+        """
+        PCA eigenvalue ratio λ1/λ2.
+        Queue → high (5-20+), Crowd → low (1-2).
+        This is THE primary queue-vs-crowd discriminator.
+        """
+        if len(centroids) < 3:
+            return 1.0
+        centered = centroids - centroids.mean(axis=0)
+        cov = np.cov(centered.T)
+        eigenvalues = np.linalg.eigvalsh(cov)
+        eigenvalues = np.sort(eigenvalues)[::-1]  # descending
+        if eigenvalues[1] < 1e-6:
+            return 99.0  # perfectly linear
+        return float(eigenvalues[0] / eigenvalues[1])
+
+    @staticmethod
+    def compute_pca_direction(centroids: np.ndarray) -> np.ndarray:
+        """Return unit vector along the principal (largest-variance) axis."""
+        if len(centroids) < 3:
+            return np.array([1.0, 0.0])
+        centered = centroids - centroids.mean(axis=0)
+        cov = np.cov(centered.T)
+        eigenvalues, eigenvectors = np.linalg.eigh(cov)
+        # eigh returns in ascending order; last column = largest eigenvalue
+        principal = eigenvectors[:, -1]
+        norm = np.linalg.norm(principal)
+        return principal / norm if norm > 1e-8 else np.array([1.0, 0.0])
+
+    @staticmethod
+    def direction_consistency(centroids: np.ndarray,
+                               min_fraction: float = 0.70) -> float:
+        """
+        What fraction of people align with the principal PCA direction?
+
+        For each person, compute the angle of their offset from the cluster
+        center relative to the principal axis.  A person "aligns" if they
+        are within ±45° of the principal direction (or its opposite, since
+        a queue extends both ways).
+
+        Returns:
+            fraction in [0, 1].  Queue → ≥ 0.70, Crowd → ~0.50.
+        """
+        if len(centroids) < 3:
+            return 1.0
+
+        center = centroids.mean(axis=0)
+        direction = ClusterAnalyzer.compute_pca_direction(centroids)
+
+        aligned = 0
+        for pt in centroids:
+            offset = pt - center
+            dist = np.linalg.norm(offset)
+            if dist < 1e-6:
+                aligned += 1  # at center, counts as aligned
+                continue
+            # Cosine of angle between offset and principal direction
+            cos_angle = abs(np.dot(offset, direction) / dist)
+            # cos(45°) ≈ 0.707; person aligns if within ±45°
+            if cos_angle >= 0.707:
+                aligned += 1
+
+        return aligned / len(centroids)
+
+    @staticmethod
+    def compute_bbox_aspect_ratio(centroids: np.ndarray) -> float:
+        """Bounding box aspect ratio (always ≥ 1.0)."""
+        if len(centroids) < 2:
+            return 1.0
+        mins = centroids.min(axis=0)
+        maxs = centroids.max(axis=0)
+        w = maxs[0] - mins[0]
+        h = maxs[1] - mins[1]
+        if min(w, h) < 1.0:
+            return 99.0
+        return max(w, h) / min(w, h)
 
     @staticmethod
     def build_adjacency(centroids: np.ndarray, radius: float) -> List[List[int]]:
-        """Build adjacency list: edge if distance < radius."""
         n = len(centroids)
         adj: List[List[int]] = [[] for _ in range(n)]
         D = cdist(centroids, centroids)
@@ -170,21 +240,14 @@ class ClusterAnalyzer:
 
     @staticmethod
     def longest_path_bfs(adj: List[List[int]], n: int) -> Tuple[int, List[int]]:
-        """
-        Find the diameter of the graph (longest shortest path).
-        Uses double-BFS: BFS from node 0 to find farthest node,
-        then BFS from that node to find the true farthest.
-
-        Returns (path_length_in_nodes, path_node_indices).
-        """
+        """Graph diameter via double-BFS."""
         if n == 0:
             return 0, []
         if n == 1:
             return 1, [0]
 
         def bfs_farthest(start: int) -> Tuple[int, Dict[int, int]]:
-            """BFS from start, return (farthest_node, parent_map)."""
-            visited = {start: -1}  # node → parent
+            visited = {start: -1}
             queue = deque([start])
             farthest = start
             while queue:
@@ -196,60 +259,18 @@ class ClusterAnalyzer:
                         queue.append(nb)
             return farthest, visited
 
-        # First BFS from node 0
         end1, _ = bfs_farthest(0)
-        # Second BFS from the farthest node found
         end2, parents = bfs_farthest(end1)
-
-        # Reconstruct path
         path = []
         node = end2
         while node != -1:
             path.append(node)
             node = parents[node]
         path.reverse()
-
         return len(path), path
 
     @staticmethod
-    def compute_cluster_width(centroids: np.ndarray,
-                               path_indices: List[int],
-                               px_per_meter: float = 96.0) -> float:
-        """
-        Compute average perpendicular width of the cluster
-        relative to the longest-path direction.
-
-        Projects all points onto the axis defined by
-        the longest path endpoints, then measures spread
-        perpendicular to that axis.
-
-        Returns width in meters.
-        """
-        if len(path_indices) < 2 or len(centroids) < 2:
-            return 0.0
-
-        # Direction vector of the longest path
-        start_pt = centroids[path_indices[0]]
-        end_pt = centroids[path_indices[-1]]
-        direction = end_pt - start_pt
-        length = np.linalg.norm(direction)
-        if length < 1e-6:
-            return 0.0
-
-        # Unit direction and perpendicular
-        unit_dir = direction / length
-        perp = np.array([-unit_dir[1], unit_dir[0]])
-
-        # Project all centroids onto perpendicular axis
-        centered = centroids - start_pt
-        perp_projections = centered @ perp
-
-        width_px = perp_projections.max() - perp_projections.min()
-        return round(width_px / px_per_meter, 2)
-
-    @staticmethod
     def compute_avg_nn_distance(centroids: np.ndarray) -> float:
-        """Average nearest-neighbour distance."""
         if len(centroids) < 2:
             return 0.0
         D = cdist(centroids, centroids)
@@ -257,22 +278,17 @@ class ClusterAnalyzer:
         return float(np.mean(D.min(axis=1)))
 
     @staticmethod
-    def compute_length_estimate(centroids: np.ndarray,
-                                 path_indices: List[int],
-                                 px_per_meter: float = 96.0) -> float:
-        """
-        Queue length along the longest path (sum of consecutive distances).
-        """
+    def compute_length_pixels(centroids: np.ndarray,
+                               path_indices: List[int]) -> float:
+        """Queue length in pixels along the longest path."""
         if len(path_indices) < 2:
             return 0.0
-
         total = 0.0
         for i in range(len(path_indices) - 1):
             p1 = centroids[path_indices[i]]
             p2 = centroids[path_indices[i + 1]]
             total += np.linalg.norm(p2 - p1)
-
-        return round(total / px_per_meter, 1)
+        return total
 
     @staticmethod
     def compute_convex_hull(centroids: np.ndarray) -> np.ndarray:
@@ -286,31 +302,44 @@ class ClusterAnalyzer:
 
 
 # ═════════════════════════════════════════════════════════════
-#  QUEUE INFO (data object)
+#  QUEUE INFO
 # ═════════════════════════════════════════════════════════════
 
 class QueueInfo:
-    """Data for a confirmed queue region."""
+    # Average seconds each person takes at the service point
+    SERVICE_SECONDS_PER_PERSON = 30
+
     __slots__ = (
         "queue_id", "centroid_list", "bbox", "hull_points",
         "person_count", "longest_path", "cluster_width",
+        "pca_ratio", "aspect_ratio",
         "avg_velocity", "length_estimate",
+        "est_wait_min", "queue_length_m",
         "is_queue", "stability_frames",
     )
 
     def __init__(self, queue_id: int, centroids: np.ndarray,
-                 longest_path: int, cluster_width: float,
-                 avg_velocity: float, length_estimate: float,
-                 stability: int = 0):
+                 longest_path: int, pca_ratio: float,
+                 aspect_ratio: float, avg_velocity: float,
+                 length_px: float, stability: int = 0):
         self.queue_id = queue_id
         self.centroid_list = centroids
         self.person_count = len(centroids)
         self.longest_path = longest_path
-        self.cluster_width = cluster_width
+        self.pca_ratio = round(pca_ratio, 1)
+        self.aspect_ratio = round(aspect_ratio, 1)
         self.avg_velocity = round(avg_velocity, 1)
-        self.length_estimate = length_estimate
+        self.length_estimate = round(length_px / 96.0, 1)  # approx meters
+        self.cluster_width = 0.0  # kept for compat
         self.is_queue = True
         self.stability_frames = stability
+
+        # ── Queue metrics ──
+        self.queue_length_m = self.length_estimate
+        # Estimated wait = people ahead × service time per person
+        self.est_wait_min = round(
+            self.person_count * self.SERVICE_SECONDS_PER_PERSON / 60.0, 1
+        )
 
         pad = 35
         self.bbox = (
@@ -319,20 +348,19 @@ class QueueInfo:
             int(centroids[:, 0].max()) + pad,
             int(centroids[:, 1].max()) + pad,
         )
-
         self.hull_points = ClusterAnalyzer.compute_convex_hull(centroids)
 
 
 # ═════════════════════════════════════════════════════════════
-#  TEMPORAL CLUSTER STATE
+#  TEMPORAL STATE
 # ═════════════════════════════════════════════════════════════
 
 class _ClusterState:
-    """Tracks a candidate queue cluster across frames."""
     __slots__ = (
         "centroid", "consecutive_frames", "confirmed", "cluster_id",
-        "last_centroids", "last_longest_path", "last_cluster_width",
-        "last_avg_velocity", "last_length_estimate",
+        "last_centroids", "last_longest_path",
+        "last_pca_ratio", "last_aspect_ratio",
+        "last_avg_velocity", "last_length_px",
     )
 
     def __init__(self, centroid: np.ndarray, cluster_id: int):
@@ -342,34 +370,37 @@ class _ClusterState:
         self.cluster_id = cluster_id
         self.last_centroids: Optional[np.ndarray] = None
         self.last_longest_path = 0
-        self.last_cluster_width = 0.0
+        self.last_pca_ratio = 0.0
+        self.last_aspect_ratio = 0.0
         self.last_avg_velocity = 0.0
-        self.last_length_estimate = 0.0
+        self.last_length_px = 0.0
 
 
 # ═════════════════════════════════════════════════════════════
-#  QUEUE DETECTOR (main orchestrator)
+#  QUEUE DETECTOR
 # ═════════════════════════════════════════════════════════════
 
 class QueueDetector:
     """
-    Full pipeline: Tracking → DBSCAN → Graph Connectivity → Filters → Temporal → Draw.
+    Pipeline: Tracking → DBSCAN → PCA + Graph → Filters → Temporal.
 
-    Config keys used:
-        dbscan_eps, min_cluster_size,
-        queue_max_velocity, queue_stability_frames,
-        queue_max_width, queue_min_path_length
+    Key insight: PCA ratio is the PRIMARY discriminator.
+      Queue (people in a line) → λ1/λ2 ≈ 5-20+
+      Crowd (people in a blob) → λ1/λ2 ≈ 1-2
     """
 
+    # ── Thresholds ──
+    PCA_RATIO_MIN = 3.0        # HARD gate: must be elongated
+    ASPECT_RATIO_MIN = 2.5     # soft: bbox elongation
+
     def __init__(self, cfg: Config):
-        self.min_cluster = max(cfg.min_cluster_size, 3)
-        self.eps = cfg.dbscan_eps * 1.2          # +20% for serpentine spacing
+        self.min_cluster = max(cfg.min_cluster_size, 5)
+        self.eps = cfg.dbscan_eps
         self.max_velocity = getattr(cfg, 'queue_max_velocity', 15.0)
-        self.stability_required = getattr(cfg, 'queue_stability_frames', 2)
-        self.max_width = getattr(cfg, 'queue_max_width', 5.0)         # meters
-        self.min_path_length = getattr(cfg, 'queue_min_path_length', 3)  # nodes
-        self.match_distance = self.eps * 2.5     # generous temporal matching
-        self.max_nn_distance = self.eps * 1.5    # relaxed neighbor distance
+        self.stability_required = getattr(cfg, 'queue_stability_frames', 5)
+        self.min_path_length = getattr(cfg, 'queue_min_path_length', 4)
+        self.match_distance = self.eps * 2.5
+        self.max_nn_distance = self.eps * 1.5
 
         self._dbscan = DBSCAN(
             eps=self.eps,
@@ -384,43 +415,22 @@ class QueueDetector:
         self._cluster_states: List[_ClusterState] = []
         self._next_queue_id = 1
 
-        print(
-            f"  [QueueDetector] init: min_cluster={self.min_cluster}, "
-            f"eps={self.eps:.0f}, max_vel={self.max_velocity}, "
-            f"stability≥{self.stability_required}, "
-            f"max_width={self.max_width}m, min_path={self.min_path_length}"
-        )
-
-    # ─────────────────────────────────────────────────────────
-    #  DETECTION PIPELINE
     # ─────────────────────────────────────────────────────────
 
     def detect(self, detections: List[Dict]) -> List[QueueInfo]:
-        """
-        Full queue detection pipeline.
-
-        Args:
-            detections: List of dicts with "centroid" → (cx, cy).
-
-        Returns:
-            List of QueueInfo — only temporally confirmed queues.
-        """
         if len(detections) < self.min_cluster:
             self._decay_clusters()
             return self._get_confirmed_queues()
 
-        # Step 2 — Track centroids (persistent IDs + velocity)
         raw_centroids = np.array(
             [d["centroid"] for d in detections], dtype=np.float64
         )
         self.tracker.update(raw_centroids)
 
-        # Step 3 — DBSCAN spatial clustering
         labels = self._dbscan.fit_predict(raw_centroids)
         unique_labels = set(labels)
         unique_labels.discard(-1)
 
-        # Steps 4–5 — Graph connectivity + filter checks
         current_candidates = []
         for label in sorted(unique_labels):
             mask = labels == label
@@ -429,66 +439,56 @@ class QueueDetector:
             if len(cluster_pts) < self.min_cluster:
                 continue
 
-            # Step 4 — Graph connectivity analysis
+            # ── HARD GATE 1: PCA elongation ──
+            pca_ratio = ClusterAnalyzer.compute_pca_ratio(cluster_pts)
+            if pca_ratio < self.PCA_RATIO_MIN:
+                continue  # This is a CROWD, not a queue
+
+            # ── HARD GATE 2: Direction consistency (≥70% aligned) ──
+            dir_consistency = ClusterAnalyzer.direction_consistency(cluster_pts)
+            if dir_consistency < 0.70:
+                continue  # People scattered in random directions
+
+            # ── HARD GATE 3: Graph path length ──
             adj = ClusterAnalyzer.build_adjacency(cluster_pts, self.eps)
             path_len, path_indices = ClusterAnalyzer.longest_path_bfs(
                 adj, len(cluster_pts)
             )
+            if path_len < self.min_path_length:
+                continue  # Too short to be a queue
 
-            # Step 5 — Compute metrics
-            cluster_width = ClusterAnalyzer.compute_cluster_width(
-                cluster_pts, path_indices
-            )
+            # ── Metrics for soft scoring ──
+            aspect_ratio = ClusterAnalyzer.compute_bbox_aspect_ratio(cluster_pts)
             avg_nn_dist = ClusterAnalyzer.compute_avg_nn_distance(cluster_pts)
             avg_velocity = self.tracker.get_avg_velocity_near(
                 cluster_pts, radius=self.eps
             )
-            length_est = ClusterAnalyzer.compute_length_estimate(
+            length_px = ClusterAnalyzer.compute_length_pixels(
                 cluster_pts, path_indices
             )
 
-            # Debug log — print ALL cluster metrics before filtering
-            print(
-                f"  [QueueDet] Cluster: size={len(cluster_pts)}, "
-                f"path={path_len}, width={cluster_width:.2f}m, "
-                f"NN={avg_nn_dist:.1f}, vel={avg_velocity:.1f}, "
-                f"len={length_est:.1f}m"
-            )
-
-            # Soft scoring: 3-of-4 criteria must pass
-            score = 0
-            if path_len >= self.min_path_length:
-                score += 1
-            if cluster_width <= self.max_width:
-                score += 1
+            # ── Soft scoring (need ≥ 2 of 3) ──
+            soft_score = 0
+            if aspect_ratio >= self.ASPECT_RATIO_MIN:
+                soft_score += 1
             if avg_velocity < self.max_velocity:
-                score += 1
+                soft_score += 1
             if avg_nn_dist < self.max_nn_distance:
-                score += 1
+                soft_score += 1
 
-            passes = score >= 3
-
-            if passes:
+            if soft_score >= 2:
                 current_candidates.append({
                     "centroid": cluster_pts.mean(axis=0),
                     "points": cluster_pts,
                     "longest_path": path_len,
-                    "cluster_width": cluster_width,
+                    "pca_ratio": pca_ratio,
+                    "aspect_ratio": aspect_ratio,
                     "avg_velocity": avg_velocity,
-                    "length_estimate": length_est,
+                    "length_px": length_px,
                 })
-            else:
-                print(
-                    f"  [QueueDet] REJECTED: score={score}/4 "
-                    f"(path≥{self.min_path_length}:{path_len >= self.min_path_length}, "
-                    f"width≤{self.max_width}:{cluster_width <= self.max_width}, "
-                    f"vel<{self.max_velocity}:{avg_velocity < self.max_velocity}, "
-                    f"nn<{self.max_nn_distance:.0f}:{avg_nn_dist < self.max_nn_distance})"
-                )
 
-        # Step 6 — Temporal stability matching
+        # Temporal stability
         self._update_temporal(current_candidates)
-
         return self._get_confirmed_queues()
 
     # ─────────────────────────────────────────────────────────
@@ -496,12 +496,9 @@ class QueueDetector:
     # ─────────────────────────────────────────────────────────
 
     def _update_temporal(self, candidates: List[Dict]):
-        """Match current candidates to existing temporal states."""
         matched_states = set()
         matched_candidates = set()
-        n_existing = len(self._cluster_states)  # count BEFORE adding new
-
-        print(f"    [Temporal] {len(candidates)} candidates, {n_existing} existing states")
+        n_existing = len(self._cluster_states)
 
         for ci, cand in enumerate(candidates):
             best_si, best_dist = -1, float("inf")
@@ -520,38 +517,35 @@ class QueueDetector:
                 state.consecutive_frames += 1
                 state.last_centroids = cand["points"]
                 state.last_longest_path = cand["longest_path"]
-                state.last_cluster_width = cand["cluster_width"]
+                state.last_pca_ratio = cand["pca_ratio"]
+                state.last_aspect_ratio = cand["aspect_ratio"]
                 state.last_avg_velocity = cand["avg_velocity"]
-                state.last_length_estimate = cand["length_estimate"]
+                state.last_length_px = cand["length_px"]
                 if state.consecutive_frames >= self.stability_required:
                     state.confirmed = True
                 matched_states.add(best_si)
                 matched_candidates.add(ci)
-                print(f"    [Temporal]   ✓ cand {ci} → state {best_si} (dist={best_dist:.0f}, frames={state.consecutive_frames}, confirmed={state.confirmed})")
-            else:
-                print(f"    [Temporal]   ✗ cand {ci} → NO MATCH (new)")
 
-        # Register new candidates (appended AFTER matching)
+        # Register NEW candidates (after matching loop)
         for ci, cand in enumerate(candidates):
             if ci not in matched_candidates:
                 ns = _ClusterState(cand["centroid"], self._next_queue_id)
                 ns.last_centroids = cand["points"]
                 ns.last_longest_path = cand["longest_path"]
-                ns.last_cluster_width = cand["cluster_width"]
+                ns.last_pca_ratio = cand["pca_ratio"]
+                ns.last_aspect_ratio = cand["aspect_ratio"]
                 ns.last_avg_velocity = cand["avg_velocity"]
-                ns.last_length_estimate = cand["length_estimate"]
+                ns.last_length_px = cand["length_px"]
                 self._next_queue_id += 1
                 self._cluster_states.append(ns)
-                print(f"    [Temporal]   + NEW state for cand {ci} (id={ns.cluster_id})")
 
-        # Decay unmatched states — ONLY pre-existing ones (not newly added)
+        # Decay ONLY pre-existing unmatched states
         to_remove = []
         for si in range(n_existing):
             if si not in matched_states:
                 self._cluster_states[si].consecutive_frames -= 1
                 if self._cluster_states[si].consecutive_frames <= 0:
                     to_remove.append(si)
-                    print(f"    [Temporal]   - EXPIRED state {si} (id={self._cluster_states[si].cluster_id})")
         for si in reversed(to_remove):
             self._cluster_states.pop(si)
 
@@ -572,9 +566,10 @@ class QueueDetector:
                     queue_id=state.cluster_id,
                     centroids=state.last_centroids,
                     longest_path=state.last_longest_path,
-                    cluster_width=state.last_cluster_width,
+                    pca_ratio=state.last_pca_ratio,
+                    aspect_ratio=state.last_aspect_ratio,
                     avg_velocity=state.last_avg_velocity,
-                    length_estimate=state.last_length_estimate,
+                    length_px=state.last_length_px,
                     stability=state.consecutive_frames,
                 ))
         return queues
@@ -585,12 +580,6 @@ class QueueDetector:
 
     def draw(self, frame: np.ndarray, queues: List[QueueInfo],
              scale_x: float = 1.0, scale_y: float = 1.0) -> np.ndarray:
-        """
-        Draw confirmed queues on frame:
-        - Bounding box (cyan)
-        - Convex hull fill (semi-transparent)
-        - Debug overlay with all metrics
-        """
         for q in queues:
             pts = q.hull_points.copy().astype(np.float64)
             pts[:, 0] *= scale_x
@@ -602,53 +591,44 @@ class QueueDetector:
             bx2 = int(q.bbox[2] * scale_x)
             by2 = int(q.bbox[3] * scale_y)
 
-            color = (0, 255, 255)  # cyan
+            color = (0, 255, 255)
+            cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 2)
 
-            # Bounding box
-            cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 3)
-
-            # Convex hull semi-transparent fill
             if len(pts) >= 3:
                 overlay = frame.copy()
                 cv2.fillPoly(overlay, [pts.reshape(-1, 1, 2)], color)
-                cv2.addWeighted(overlay, 0.12, frame, 0.88, 0, frame)
+                cv2.addWeighted(overlay, 0.10, frame, 0.90, 0, frame)
                 cv2.polylines(frame, [pts.reshape(-1, 1, 2)], True, color, 2)
 
-            # Debug overlay label block
+            # Label
             lines = [
-                f"QUEUE DETECTED: {q.person_count} people",
-                f"Path: {q.longest_path} | Width: {q.cluster_width}m",
-                f"Vel: {q.avg_velocity} | Len: ~{q.length_estimate}m",
+                f"QUEUE: {q.person_count} ppl | ~{q.queue_length_m}m",
+                f"Wait: ~{q.est_wait_min} min",
                 f"Stable: {q.stability_frames}f",
             ]
 
             lx = bx1 + 4
             ly = by1 - 8
-            if ly < 60:
+            if ly < 40:
                 ly = by2 + 20
 
-            # Background
             max_tw = 0
             line_h = 20
             for line in lines:
-                tw, _ = cv2.getTextSize(
-                    line, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1
-                )[0]
+                tw, _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)[0]
                 max_tw = max(max_tw, tw)
-            box_h = line_h * len(lines) + 12
-            cv2.rectangle(frame, (lx - 4, ly - line_h - 4),
-                          (lx + max_tw + 8, ly + box_h - line_h),
+            box_h = line_h * len(lines) + 8
+            cv2.rectangle(frame, (lx - 4, ly - line_h - 2),
+                          (lx + max_tw + 6, ly + box_h - line_h),
                           (0, 0, 0), -1)
-            cv2.rectangle(frame, (lx - 4, ly - line_h - 4),
-                          (lx + max_tw + 8, ly + box_h - line_h),
-                          color, 2)
+            cv2.rectangle(frame, (lx - 4, ly - line_h - 2),
+                          (lx + max_tw + 6, ly + box_h - line_h),
+                          color, 1)
 
-            # Text lines
             for i, line in enumerate(lines):
-                text_color = color if i == 0 else (200, 200, 200)
-                thickness = 2 if i == 0 else 1
                 cv2.putText(frame, line, (lx, ly + i * line_h),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                            text_color, thickness, cv2.LINE_AA)
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            color if i == 0 else (200, 200, 200),
+                            1, cv2.LINE_AA)
 
         return frame
