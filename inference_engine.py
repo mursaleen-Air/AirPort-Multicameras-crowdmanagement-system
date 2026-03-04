@@ -1,59 +1,57 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
 ║  Inference Engine                                           ║
-║  Single YOLOv8n model, batch inference across all streams   ║
+║  Roboflow head-detection model (local inference)            ║
 ╚══════════════════════════════════════════════════════════════╝
 
-Key design:
-    - Model loaded ONCE on GPU (or CPU fallback)
-    - Batch inference: all streams' frames passed in one call
-    - Returns per-frame person centroids + bounding boxes
-    - No tracking, no segmentation — raw detections only
-
-GPU Memory:
-    YOLOv8n weights  ≈ 6 MB (FP32) / 3 MB (FP16)
-    Inference @480px ≈ 180 MB
-    Batch of 15      ≈  80 MB extra
-    Total           ≈ 260 MB (safe for MX250)
+Person detection using Roboflow's head-detection-vornn/2 model
+running locally. Head detection is more reliable for overhead
+airport cameras where bodies overlap but heads are visible.
 """
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import os
+from typing import Dict, List
 
 import numpy as np
-from ultralytics import YOLO
 
 from config import Config
 
+API_KEY = "ZoGNvDQ7Mlczzmm8oVRe"
 
-PERSON_CLASS_ID = 0
+# ─── Lazy-loaded head detection model ──────────────────────
+_head_model = None
+
+
+def _get_head_model():
+    """Load head-detection model locally (downloaded once, cached)."""
+    global _head_model
+    if _head_model is None:
+        os.environ["ROBOFLOW_API_KEY"] = API_KEY
+        from inference import get_model
+        print("  [InferenceEngine] Loading head-detection model locally...")
+        _head_model = get_model(model_id="head-detection-vornn/2", api_key=API_KEY)
+        print("  [InferenceEngine] ✔ Head model loaded.")
+    return _head_model
 
 
 class InferenceEngine:
-    """
-    Singleton-style YOLO inference wrapper.
-    Loads the model once and provides batch detection.
-    """
+    """Person detection via Roboflow head-detection model (local)."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.model = YOLO(cfg.model_path)
-
-        # Force model to target device on first call
         self._device = cfg.resolved_device
-        print(f"  [InferenceEngine] Model loaded: {cfg.model_path}")
         print(f"  [InferenceEngine] Device: {self._device}, imgsz: {cfg.imgsz}")
+
+        # Preload head model
+        _get_head_model()
 
     def detect_batch(
         self, frames: List[np.ndarray], stream_ids: List[str]
     ) -> Dict[str, List[Dict]]:
         """
-        Run YOLO on a batch of frames (one per stream).
-
-        Args:
-            frames:     List of BGR np.ndarrays (can be different sizes).
-            stream_ids: Parallel list of stream identifiers.
+        Run head detection on each frame.
 
         Returns:
             Dict mapping stream_id → list of detections:
@@ -62,32 +60,39 @@ class InferenceEngine:
         if not frames:
             return {}
 
-        # Run batch inference — YOLO handles list of frames natively
-        results = self.model(
-            frames,
-            conf=self.cfg.confidence,
-            classes=[PERSON_CLASS_ID],
-            imgsz=self.cfg.imgsz,
-            device=self._device,
-            verbose=False,
-        )
-
-        # Split results back per stream
+        model = _get_head_model()
         output: Dict[str, List[Dict]] = {}
-        for i, (result, sid) in enumerate(zip(results, stream_ids)):
+
+        for frame, sid in zip(frames, stream_ids):
             detections = []
-            boxes = result.boxes
-            if boxes is not None and len(boxes) > 0:
-                for box in boxes:
-                    x1, y1, x2, y2 = box.xyxy[0].tolist()
-                    conf = float(box.conf[0])
-                    cx = (x1 + x2) / 2
-                    cy = y2  # bottom-center (feet position)
+            try:
+                results = model.infer(frame)[0]
+                predictions = results.predictions if hasattr(results, 'predictions') else []
+
+                for pred in predictions:
+                    conf = float(pred.confidence) if hasattr(pred, 'confidence') else 0
+                    if conf < self.cfg.confidence:
+                        continue
+
+                    cx = float(pred.x) if hasattr(pred, 'x') else 0
+                    cy = float(pred.y) if hasattr(pred, 'y') else 0
+                    w = float(pred.width) if hasattr(pred, 'width') else 0
+                    h = float(pred.height) if hasattr(pred, 'height') else 0
+
+                    x1 = cx - w / 2
+                    y1 = cy - h / 2
+                    x2 = cx + w / 2
+                    y2 = cy + h / 2
+
                     detections.append({
                         "bbox": [x1, y1, x2, y2],
                         "centroid": (cx, cy),
                         "conf": conf,
                     })
+
+            except Exception as e:
+                print(f"  [InferenceEngine] Error on {sid}: {e}")
+
             output[sid] = detections
 
         return output

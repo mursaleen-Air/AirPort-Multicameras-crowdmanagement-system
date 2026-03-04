@@ -1,26 +1,20 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║  Multi-Stream Queue Detection — Main Entry Point            ║
-║  POC optimised for NVIDIA MX250 (2GB VRAM)                  ║
+║  Airport Luggage Congestion Monitor — Main Entry Point      ║
 ╚══════════════════════════════════════════════════════════════╝
 
 Architecture:
     main.py             → CLI entry point
     config.py           → Centralised configuration
     video_manager.py    → Multi-video I/O + frame skipping
-    inference_engine.py → Single YOLO model, batch inference
-    queue_detector.py   → DBSCAN + linear regression
+    luggage_detector.py → Roboflow airport-luggage model + congestion
     scheduler.py        → Round-robin orchestration
+    display_app.py      → Premium Tkinter display UI
 
 Usage:
     python main.py                          # run with multistream.yaml
     python main.py --config my_config.yaml  # custom config
     python main.py --save                   # save mode instead of display
-
-Performance on MX250 / i5-8th / 8GB RAM:
-    4 streams @ 480px → ~8 fps total (2 fps per stream)
-    15 streams @ 480px → ~2 fps total (~0.13 fps per stream)
-    GPU VRAM usage: ~300 MB (out of 2048 MB)
 """
 
 from __future__ import annotations
@@ -33,7 +27,7 @@ from scheduler import Scheduler
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Multi-Stream Queue Detection POC",
+        description="Airport Luggage Congestion Monitor",
     )
     parser.add_argument(
         "--config", "-c",
@@ -59,7 +53,7 @@ def main():
 
     # Banner
     print(f"\n{'═'*60}")
-    print(f"  MULTI-STREAM QUEUE DETECTION POC")
+    print(f"  AIRPORT LUGGAGE CONGESTION MONITOR")
     print(f"{'═'*60}")
     print(cfg.summary())
     print(f"{'═'*60}\n")

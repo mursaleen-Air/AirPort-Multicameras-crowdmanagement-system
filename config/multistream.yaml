@@ -12,12 +12,19 @@
 # ═══════════════════════════════════════════════════════════
 
 # -- Video Input Folder ------------------------------------
-video_folder: "input_videos"
+video_folder: "luggage-congestion videos"
 
 # -- Model / Inference ------------------------------------
 model_path: "yolov8m.pt"
 imgsz: 960                    # Higher res catches small/distant people
 confidence: 0.12            # Higher threshold filters floor reflections
+
+# -- Luggage Detection (YOLOv8 COCO luggage classes) ------
+luggage_detection: true        # Enable luggage congestion detection
+luggage_confidence: 0.25       # Min confidence for luggage detections (0.0 - 1.0)
+luggage_overlap: 0.45          # NMS overlap threshold
+luggage_use_api: false         # false = YOLOv8 local (FAST + RELIABLE), true = Roboflow API fallback
+detect_every_n: 1              # frame sampling: detect every Nth frame (2 = skip every other)
 device: "auto"
 
 # -- Frame Processing -------------------------------------

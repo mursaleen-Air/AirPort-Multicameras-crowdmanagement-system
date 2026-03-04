@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-import torch
 import yaml
 
 
@@ -57,6 +56,13 @@ class Config:
     queue_max_velocity: float = 15.0    # max avg velocity (px/frame)
     queue_stability_frames: int = 5     # consecutive frames to confirm
 
+    # ── Luggage Detection (YOLOv8 COCO luggage classes) ────────
+    luggage_detection: bool = False      # enable luggage congestion detection
+    luggage_confidence: float = 0.25     # min confidence for luggage model
+    luggage_overlap: float = 0.45        # NMS overlap threshold
+    luggage_use_api: bool = False        # False = YOLOv8 local, True = Roboflow API fallback
+    detect_every_n: int = 1              # frame sampling: detect every Nth frame per camera
+
     # ── Output ───────────────────────────────────────────────
     output_mode: str = "display"        # "display" or "save"
     output_dir: str = "output/processed"
@@ -73,7 +79,11 @@ class Config:
 
     def _resolve_device(self):
         if self.device == "auto":
-            self.resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+            try:
+                import torch
+                self.resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+            except ImportError:
+                self.resolved_device = "cpu"
         else:
             self.resolved_device = self.device
 
@@ -123,6 +133,11 @@ class Config:
             queue_min_path_length=raw.get("queue_min_path_length", 4),
             queue_max_velocity=raw.get("queue_max_velocity", 15.0),
             queue_stability_frames=raw.get("queue_stability_frames", 5),
+            luggage_detection=raw.get("luggage_detection", False),
+            luggage_confidence=raw.get("luggage_confidence", 0.25),
+            luggage_overlap=raw.get("luggage_overlap", 0.45),
+            luggage_use_api=raw.get("luggage_use_api", False),
+            detect_every_n=raw.get("detect_every_n", 1),
             output_mode=raw.get("output_mode", "display"),
             output_dir=raw.get("output_dir", "output/processed"),
             grid_width=raw.get("grid_width", 1280),
@@ -139,13 +154,11 @@ class Config:
 
     def summary(self) -> str:
         return (
-            f"  Model       : {self.model_path} @ {self.imgsz}px\n"
             f"  Device      : {self.resolved_device}\n"
             f"  Target FPS  : {self.target_fps} per stream\n"
-            f"  Confidence  : {self.confidence}\n"
-            f"  DBSCAN eps  : {self.dbscan_eps}, min_cluster: {self.min_cluster_size}\n"
-            f"  Max width   : {self.queue_max_width}m, min_path: {self.queue_min_path_length}\n"
-            f"  Max velocity: {self.queue_max_velocity}, stability: {self.queue_stability_frames}f\n"
+            f"  Luggage eng : {'Roboflow API' if self.luggage_use_api else 'YOLOv8 Local'}\n"
+            f"  Luggage conf: {self.luggage_confidence}\n"
+            f"  Luggage NMS : {self.luggage_overlap}\n"
             f"  Output      : {self.output_mode}\n"
             f"  Videos      : {len(self.video_sources)}"
         )

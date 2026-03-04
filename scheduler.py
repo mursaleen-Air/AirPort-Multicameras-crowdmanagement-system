@@ -1,18 +1,15 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
-║  Round-Robin Scheduler                                      ║
-║  Coordinates batch inference + full analytics across streams║
+║  Luggage Detection Scheduler                                ║
+║  Coordinates luggage detection + congestion analytics       ║
 ╚══════════════════════════════════════════════════════════════╝
 
 Pipeline per cycle:
     1. VideoManager reads frames (round-robin)
-    2. Collect frames due for processing
-    3. InferenceEngine runs batch detection
-    4. QueueDetector finds queue formations
-    5. PerStreamAnalytics runs full analytics (density, congestion,
-       flow, wait times) per stream
-    6. Draw comprehensive overlays + build grid
-    7. Generate JSON reports
+    2. LuggageDetector runs inference on each frame
+    3. Congestion scoring + density classification
+    4. Draw annotated overlays + send to display app
+    5. Generate JSON reports with congestion data
 """
 
 from __future__ import annotations
@@ -27,28 +24,50 @@ import cv2
 import numpy as np
 
 from config import Config
-from inference_engine import InferenceEngine
-from queue_detector import QueueDetector, QueueInfo
 from video_manager import VideoManager
-from analytics_engine import (
-    PerStreamAnalytics, StreamAnalyticsResult,
-)
-from display_app import CrowdAnalyticsApp
+from luggage_detector import LuggageDetector, LuggageCongestion
+from display_app import LuggageAnalyticsApp
+
+
+# ── Colour constants for HUD overlay ────────────────────────
+COL_GREEN   = (0, 200, 0)
+COL_YELLOW  = (0, 220, 220)
+COL_ORANGE  = (0, 140, 255)
+COL_RED     = (0, 0, 255)
+COL_WHITE   = (240, 240, 240)
+COL_ACCENT  = (170, 212, 0)    # teal-ish in BGR
+COL_MUTED   = (120, 120, 160)
+
+DENSITY_COLORS = {
+    "LOW":      COL_GREEN,
+    "MEDIUM":   COL_YELLOW,
+    "HIGH":     COL_ORANGE,
+    "CRITICAL": COL_RED,
+}
 
 
 class Scheduler:
-    """Orchestrates the multi-stream pipeline with full analytics."""
+    """Orchestrates the luggage detection + congestion analytics pipeline."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
-        self.engine = InferenceEngine(cfg)
         self.video_manager = VideoManager(cfg)
 
-        # Per-stream analytics (initialised after streams open)
-        self._analytics: Dict[str, PerStreamAnalytics] = {}
+        # Luggage detection — runs on RAW frames, never on UI frames
+        self._luggage_detector = LuggageDetector(
+            confidence=cfg.luggage_confidence,
+            overlap=cfg.luggage_overlap,
+            use_api=cfg.luggage_use_api,
+            detect_every_n=cfg.detect_every_n,
+            debug=True,
+            model_path=cfg.model_path,
+            imgsz=cfg.imgsz,
+            device=cfg.device,
+        )
+        self._luggage_results: Dict[str, LuggageCongestion] = {}
 
-        # Tkinter display app
-        self._app: Optional[CrowdAnalyticsApp] = None
+        # Display app
+        self._app: Optional[LuggageAnalyticsApp] = None
 
         # JSON output
         self.json_dir = Path(cfg.output_dir) / "json"
@@ -57,8 +76,9 @@ class Scheduler:
         self._json_count = 0
 
         # Stats
-        self.total_batches = 0
-        self.total_detections = 0
+        self.total_cycles = 0
+        self.total_luggage_detections = 0
+        self.active_alerts = 0
 
     def run(self):
         """Main scheduling loop."""
@@ -67,33 +87,20 @@ class Scheduler:
             print("[Scheduler] No streams opened. Exiting.")
             return
 
-        # Init per-stream analytics + per-stream queue detectors
-        self._queue_detectors: Dict[str, QueueDetector] = {}
-        for sid, state in self.video_manager.streams.items():
-            self._queue_detectors[sid] = QueueDetector(self.cfg)
-            self._analytics[sid] = PerStreamAnalytics(
-                cfg=self.cfg,
-                stream_id=sid,
-                frame_w=state.width,
-                frame_h=state.height,
-                fps=state.fps,
-            )
-
         print(f"\n{'═'*60}")
-        print(f"  AIRPORT CROWD ANALYTICS — MULTI-STREAM")
+        print(f"  AIRPORT LUGGAGE CONGESTION MONITOR")
         print(f"  Streams: {opened}")
         print(f"{'═'*60}\n")
 
-        # Launch Tkinter display (4 cameras per page)
+        # Launch display
         if self.cfg.output_mode == "display":
-            self._app = CrowdAnalyticsApp(total_streams=opened)
+            self._app = LuggageAnalyticsApp(total_streams=opened)
 
         start_wall = time.time()
-        cycle = 0
 
         try:
             while self.video_manager.has_active_streams():
-                cycle += 1
+                self.total_cycles += 1
 
                 # Check if user stopped via GUI
                 if self._app and not self._app.is_running:
@@ -103,50 +110,38 @@ class Scheduler:
                 # 1. Read frames (round-robin)
                 ready_frames, ready_ids = self.video_manager.read_round_robin()
 
-                # 2. Batch inference
-                detections_map: Dict[str, List[Dict]] = {}
-                if ready_frames:
-                    detections_map = self.engine.detect_batch(ready_frames, ready_ids)
-                    self.total_batches += 1
-
-                # 3. Queue detection + full analytics per stream
+                # 2. Luggage detection + congestion on each frame
+                self.active_alerts = 0
                 for sid in ready_ids:
-                    dets = detections_map.get(sid, [])
-                    self.total_detections += len(dets)
-
-                    # Queue detection (per-stream tracker + DBSCAN + temporal)
-                    qd = self._queue_detectors.get(sid)
-                    queues = qd.detect(dets) if qd else []
-
-                    # Full analytics
                     state = self.video_manager.get_stream_state(sid)
-                    if state:
-                        video_time = self.video_manager.get_video_time(sid)
-                        result = self._analytics[sid].update(
-                            detections=dets,
-                            queues=queues,
-                            frame_idx=state.frame_count,
-                            video_time=video_time,
-                        )
-                        state.last_queues = queues
-                        state.last_detections = dets
+                    if state is None or state.last_frame is None:
+                        continue
 
-                # 4. Build annotated frames + send to Tkinter app
+                    lug = self._luggage_detector.detect(
+                        state.last_frame, stream_id=sid
+                    )
+                    self._luggage_results[sid] = lug
+                    self.total_luggage_detections += lug.total_items
+
+                    if lug.density_level in ("HIGH", "CRITICAL"):
+                        self.active_alerts += 1
+
+                # 3. Build annotated frames + send to display
                 self._update_display()
 
-                # 5. JSON reports
+                # 4. JSON reports
                 wall_elapsed = time.time() - start_wall
                 if wall_elapsed - self._last_json_time >= self.cfg.json_interval_seconds:
                     self._write_json_report(wall_elapsed)
                     self._last_json_time = wall_elapsed
 
-                # 6. Progress log
-                if cycle % 50 == 0:
+                # 5. Progress log
+                if self.total_cycles % 50 == 0:
                     active = self.video_manager.get_active_count()
-                    fps_actual = cycle / max(time.time() - start_wall, 0.1)
+                    fps_actual = self.total_cycles / max(time.time() - start_wall, 0.1)
                     status = (
-                        f"Cycle {cycle} | Active: {active}/{opened} | "
-                        f"{fps_actual:.1f} c/s | Det: {self.total_detections}"
+                        f"Cycle {self.total_cycles} | Active: {active}/{opened} | "
+                        f"{fps_actual:.1f} c/s | Luggage: {self.total_luggage_detections}"
                     )
                     print(f"  {status}")
                     if self._app:
@@ -155,210 +150,212 @@ class Scheduler:
         except KeyboardInterrupt:
             print("\n  [Scheduler] Ctrl+C — shutting down.")
         finally:
-            self._cleanup(start_wall, cycle)
+            self._cleanup(start_wall)
 
     # ═════════════════════════════════════════════════════════
-    #  DISPLAY UPDATE (sends annotated frames to Tkinter app)
+    #  DISPLAY UPDATE
     # ═════════════════════════════════════════════════════════
 
     def _update_display(self):
-        """Annotate each stream's frame and send to Tkinter app."""
+        """Annotate each stream's frame and send to display app."""
         for sid in self.video_manager._stream_order:
             state = self.video_manager.get_stream_state(sid)
             if state is None or state.last_frame is None:
                 continue
 
-            frame = state.last_frame.copy()
-            analytics = self._analytics.get(sid)
-            result = analytics.get_last_result() if analytics else None
+            # Detection runs on RAW frame — bboxes in original coords
+            display_frame = state.last_frame.copy()
+            lug = self._luggage_results.get(sid)
 
-            # Draw bounding boxes on all detected people
-            dets = getattr(state, 'last_detections', [])
-            for det in dets:
-                x1, y1, x2, y2 = [int(v) for v in det["bbox"]]
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cx, cy = int(det["centroid"][0]), int(det["centroid"][1])
-                cv2.circle(frame, (cx, cy), 5, (0, 0, 255), -1)
+            # Draw luggage bounding boxes on the display copy
+            if lug:
+                display_frame = self._luggage_detector.draw(display_frame, lug)
 
-            # Draw queue regions (DBSCAN auto-detected, temporally stable)
-            qd = self._queue_detectors.get(sid)
-            if state.last_queues and qd:
-                frame = qd.draw(
-                    frame, state.last_queues,
-                    scale_x=1.0, scale_y=1.0,
-                )
+            # Draw HUD overlay on display copy
+            self._draw_hud(display_frame, sid, lug)
 
-            # Draw HUD
-            self._draw_hud(frame, sid, state, result)
-
-            # Send to Tkinter app
+            # Send to display app
             if self._app:
-                self._app.update_frame(sid, frame)
+                self._app.update_frame(sid, display_frame)
 
-        # Refresh the visible page and process Tkinter events
+                # Send stats for sidebar
+                if lug:
+                    self._app.update_luggage_stats(sid, {
+                        "total_items": lug.total_items,
+                        "density_level": lug.density_level,
+                        "congestion_score": lug.congestion_score,
+                        "cluster_count": lug.cluster_count,
+                    })
+
+        # Update global stats + refresh
         if self._app:
+            self._app.update_global_stats(
+                total_luggage=self.total_luggage_detections,
+                cycles=self.total_cycles,
+                alerts=self.active_alerts,
+            )
             self._app.refresh_display()
             self._app.tick()
 
+    # ═════════════════════════════════════════════════════════
+    #  HUD DRAWING
+    # ═════════════════════════════════════════════════════════
 
-    def _draw_hud(self, frame: np.ndarray, sid: str, state, result):
-        """Draw clean HUD — people count, queue status, density, alerts."""
+    def _draw_hud(self, frame: np.ndarray, sid: str, lug: Optional[LuggageCongestion]):
+        """Draw a clean, modern HUD overlay — all sizes normalised to frame height."""
         h, w = frame.shape[:2]
 
+        # Scale factor: everything designed for 480px, scales to actual resolution
+        s = h / 480.0
+
+        # Precompute scaled values
+        font_main  = 0.55 * s      # main text (camera label, luggage count)
+        font_small = 0.45 * s      # secondary text (clusters, congestion %)
+        font_badge = 0.40 * s      # badge text (density label)
+        thick_main = max(1, round(1.5 * s))
+        thick_thin = max(1, round(1 * s))
+        pad        = max(4, round(10 * s))    # general padding from edges
+        line_gap   = max(12, round(24 * s))   # vertical gap between text lines
+
+        banner_h   = max(20, round(40 * s))
+        panel_h    = max(40, round(75 * s))
+        dot_r      = max(4, round(10 * s))
+        bar_h      = max(2, round(4 * s))
+        accent_th  = max(1, round(1.5 * s))
+
         # ── TOP BANNER ───────────────────────────────────────
-        cv2.rectangle(frame, (0, 0), (w, 50), (0, 0, 0), -1)
+        overlay = frame[:banner_h, :].copy()
+        cv2.rectangle(frame, (0, 0), (w, banner_h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.15, frame[:banner_h, :], 0.85, 0, frame[:banner_h, :])
+
+        # Accent line
+        cv2.line(frame, (0, banner_h), (w, banner_h), COL_ACCENT, accent_th)
+
+        # Camera label
         video_time = self.video_manager.get_video_time(sid)
-        n_people = len(getattr(state, 'last_detections', []))
+        cam_text = f"{sid.upper()}  |  t={video_time:.1f}s"
+        text_y = banner_h - max(4, round(8 * s))
+        cv2.putText(frame, cam_text,
+                    (pad, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_main,
+                    COL_WHITE, thick_main, cv2.LINE_AA)
 
-        cv2.putText(frame, f"{sid} | t={video_time:.1f}s | People: {n_people}",
-                    (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.85,
-                    (0, 200, 255), 2, cv2.LINE_AA)
-
-        # Status dot (green=ok, yellow=queues, red=congested)
-        if result and result.alerts:
-            dot_color = (0, 0, 255)
-        elif result and result.queues:
-            dot_color = (0, 255, 255)
+        # Status dot
+        if lug:
+            dot_color = DENSITY_COLORS.get(lug.density_level, COL_GREEN)
         else:
-            dot_color = (0, 255, 0)
-        cv2.circle(frame, (w - 30, 25), 14, dot_color, -1)
+            dot_color = COL_MUTED
+        dot_x = w - pad - dot_r
+        dot_y = banner_h // 2
+        cv2.circle(frame, (dot_x, dot_y), dot_r, dot_color, -1)
+        cv2.circle(frame, (dot_x, dot_y), dot_r, (40, 40, 60), max(1, round(s)))
 
         # ── BOTTOM PANEL ─────────────────────────────────────
-        panel_h = 80
-        cv2.rectangle(frame, (0, h - panel_h), (w, h), (0, 0, 0), -1)
-        cv2.rectangle(frame, (0, h - panel_h), (w, h), (50, 50, 50), 1)
+        panel_top = h - panel_h
+        overlay_bot = frame[panel_top:, :].copy()
+        cv2.rectangle(frame, (0, panel_top), (w, h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay_bot, 0.1, frame[panel_top:, :], 0.9, 0, frame[panel_top:, :])
+        cv2.line(frame, (0, panel_top), (w, panel_top), (40, 50, 70), max(1, round(s)))
 
-        y = h - panel_h + 25
+        y = panel_top + line_gap
 
-        # Queue status line — show new metrics
-        if result and result.queues:
-            n_q = len(result.queues)
-            total_ppl = sum(q.person_count for q in result.queues)
-            best_q = max(result.queues, key=lambda q: q.stability_frames)
-            q_color = (0, 255, 255) if total_ppl <= 10 else (0, 0, 255)
-            avg_wait = max(q.est_wait_min for q in result.queues)
-            total_len = sum(q.queue_length_m for q in result.queues)
-            cv2.putText(frame,
-                        f"QUEUE: {n_q} | "
-                        f"{total_ppl} people | "
-                        f"~{total_len}m | "
-                        f"Wait: ~{avg_wait} min | "
-                        f"Stable: {best_q.stability_frames}f",
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                        q_color, 2, cv2.LINE_AA)
+        if lug and lug.total_items > 0:
+            density_color = DENSITY_COLORS.get(lug.density_level, COL_GREEN)
+
+            # "LUGGAGE: N"
+            cv2.putText(frame, f"LUGGAGE: {lug.total_items}",
+                        (pad, y), cv2.FONT_HERSHEY_SIMPLEX, font_main,
+                        COL_WHITE, thick_main, cv2.LINE_AA)
+
+            # Density badge
+            badge_text = lug.density_level
+            (tw, th), _ = cv2.getTextSize(badge_text, cv2.FONT_HERSHEY_SIMPLEX,
+                                           font_badge, thick_main)
+            badge_x = pad + max(80, round(130 * s))
+            badge_pad = max(2, round(4 * s))
+            cv2.rectangle(frame,
+                          (badge_x, y - th - badge_pad),
+                          (badge_x + tw + badge_pad * 3, y + badge_pad),
+                          density_color, -1)
+            cv2.putText(frame, badge_text,
+                        (badge_x + badge_pad, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, font_badge,
+                        (0, 0, 0), thick_main, cv2.LINE_AA)
+
+            # Congestion score
+            score_x = badge_x + tw + badge_pad * 3 + pad
+            cv2.putText(frame, f"Congestion: {lug.congestion_score:.0%}",
+                        (score_x, y), cv2.FONT_HERSHEY_SIMPLEX, font_small,
+                        density_color, thick_thin, cv2.LINE_AA)
+
+            # Second line
+            y += line_gap
+            cv2.putText(frame, f"Clusters: {lug.cluster_count}",
+                        (pad, y), cv2.FONT_HERSHEY_SIMPLEX, font_small,
+                        COL_MUTED, thick_thin, cv2.LINE_AA)
+
+            if lug.density_level in ("HIGH", "CRITICAL"):
+                alert_text = "CONGESTION ALERT" if lug.density_level == "CRITICAL" else "HIGH DENSITY"
+                alert_x = pad + max(80, round(130 * s))
+                cv2.putText(frame, alert_text,
+                            (alert_x, y), cv2.FONT_HERSHEY_SIMPLEX, font_small,
+                            COL_RED, thick_main, cv2.LINE_AA)
         else:
-            cv2.putText(frame, "No Queue Detected",
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
-                        (0, 200, 0), 2, cv2.LINE_AA)
+            cv2.putText(frame, "No luggage detected",
+                        (pad, y), cv2.FONT_HERSHEY_SIMPLEX, font_main,
+                        COL_MUTED, thick_thin, cv2.LINE_AA)
 
-        y += 28
-
-        # Density + alerts line
-        if result and result.alerts:
-            cv2.putText(frame, f"ALERT: {result.alerts[0][:55]}",
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                        (0, 0, 255), 2, cv2.LINE_AA)
-        elif result:
-            density_text = f"Density: {result.total_people} people | "
-            if result.total_people > 15:
-                density_text += "HIGH"
-                color = (0, 140, 255)
-            elif result.total_people > 8:
-                density_text += "MEDIUM"
-                color = (0, 220, 220)
-            else:
-                density_text += "LOW"
-                color = (0, 200, 0)
-            cv2.putText(frame, density_text,
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                        color, 1, cv2.LINE_AA)
-
+        # ── Congestion progress bar (bottom edge) ────────────
+        if lug:
+            bar_y = h - bar_h
+            bar_w = int(w * min(lug.congestion_score, 1.0))
+            bar_color = DENSITY_COLORS.get(lug.density_level, COL_GREEN)
+            cv2.rectangle(frame, (0, bar_y), (w, h), (20, 20, 30), -1)
+            if bar_w > 0:
+                cv2.rectangle(frame, (0, bar_y), (bar_w, h), bar_color, -1)
 
     # ═════════════════════════════════════════════════════════
-    #  JSON REPORTS (comprehensive)
+    #  JSON REPORTS
     # ═════════════════════════════════════════════════════════
 
     def _write_json_report(self, wall_elapsed: float):
-        """Write comprehensive JSON report for all streams."""
+        """Write JSON report with luggage congestion data per camera."""
         self._json_count += 1
+        ts = datetime.now(timezone.utc).isoformat()
 
-        streams_data = {}
+        checkpoints = []
         for sid, state in self.video_manager.streams.items():
-            analytics = self._analytics.get(sid)
-            result = analytics.get_last_result() if analytics else None
+            lug = self._luggage_results.get(sid)
 
-            zones_data = {}
-            if result:
-                for zname, zm in result.zone_metrics.items():
-                    zones_data[zname] = {
-                        "person_count": zm.person_count,
-                        "density_per_sqm": zm.density_per_sqm,
-                        "density_level": zm.density_level.value,
-                        "is_congested": zm.is_congested,
-                        "queue_detected": zm.queue_detected,
-                        "queue_length": zm.queue_length,
-                        "avg_wait_seconds": zm.avg_wait_seconds,
-                        "queue_growth_trend": zm.queue_growth_trend,
-                    }
-
-            queues_data = []
-            if result:
-                for q in result.queues:
-                    queues_data.append({
-                        "queue_id": q.queue_id,
-                        "person_count": q.person_count,
-                        "queue_length_m": q.queue_length_m,
-                        "est_wait_min": q.est_wait_min,
-                        "pca_ratio": q.pca_ratio,
-                        "aspect_ratio": q.aspect_ratio,
-                        "avg_velocity": q.avg_velocity,
-                        "stability_frames": q.stability_frames,
-                    })
-
-            flow_data = {}
-            if result:
-                fm = result.flow_metrics
-                flow_data = {
-                    "zone_transitions": fm.zone_transitions,
-                    "bottleneck_zones": fm.bottleneck_zones,
-                    "high_traffic_routes": fm.high_traffic_routes,
-                    "underutilized_zones": fm.underutilized_zones,
-                }
-
-            streams_data[sid] = {
-                "video_time_seconds": round(
-                    self.video_manager.get_video_time(sid), 1
-                ),
-                "finished": state.finished,
-                "total_people": result.total_people if result else 0,
-                "zones": zones_data,
-                "queues": queues_data,
-                "flow": flow_data,
-                "alerts": result.alerts if result else [],
+            luggage_data = lug.to_dict() if lug else {
+                "total_luggage": 0,
+                "density_level": "LOW",
+                "congestion_score": 0,
+                "cluster_count": 0,
+                "items": [],
             }
 
-        report = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "wall_elapsed_seconds": round(wall_elapsed, 1),
-            "active_streams": self.video_manager.get_active_count(),
-            "total_batches": self.total_batches,
-            "total_detections": self.total_detections,
-            "streams": streams_data,
-        }
+            cam_num = sid.replace("cam_", "")
+            checkpoint = {
+                "timestamp": ts,
+                "checkpoint_id": f"AIRPORT-CAM-{cam_num}",
+                "video_time": round(self.video_manager.get_video_time(sid), 1),
+                "luggage": luggage_data,
+                "alert": luggage_data["density_level"] in ("HIGH", "CRITICAL"),
+            }
+            checkpoints.append(checkpoint)
 
         path = self.json_dir / f"report_{self._json_count:04d}.json"
         with open(path, "w") as f:
-            json.dump(report, f, indent=2)
+            json.dump(checkpoints, f, indent=2)
 
     # ═════════════════════════════════════════════════════════
     #  CLEANUP
     # ═════════════════════════════════════════════════════════
 
-    def _cleanup(self, start_wall: float, cycles: int):
+    def _cleanup(self, start_wall: float):
         elapsed = time.time() - start_wall
         self.video_manager.close_all()
 
-        # Destroy Tkinter app
         if self._app:
             self._app.destroy()
             self._app = None
@@ -366,10 +363,9 @@ class Scheduler:
         print(f"\n{'═'*60}")
         print(f"  PIPELINE COMPLETE")
         print(f"{'═'*60}")
-        print(f"  Total cycles       : {cycles}")
-        print(f"  Wall-clock time    : {elapsed:.1f}s")
-        print(f"  Batch inferences   : {self.total_batches}")
-        print(f"  Total detections   : {self.total_detections}")
-        print(f"  JSON reports       : {self._json_count}")
+        print(f"  Total cycles         : {self.total_cycles}")
+        print(f"  Wall-clock time      : {elapsed:.1f}s")
+        print(f"  Luggage detections   : {self.total_luggage_detections}")
+        print(f"  JSON reports         : {self._json_count}")
         print(f"{'═'*60}")
         print("✅ Done.")
